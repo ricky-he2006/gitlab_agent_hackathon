@@ -1,0 +1,218 @@
+# GitLab CI/CD Pipeline for Aegis Security Automation
+# This pipeline runs security scanners and triggers Aegis orchestrator
+
+stages:
+  - validate
+  - security-scan
+  - aegis-orchestrate
+
+# Variables
+variables:
+  GITLAB_API_VERSION: "4"
+  SECURITY_SCANNERS_TIMEOUT: "3600"
+  AEGIS_TRIGGER_TOKEN: "${AEGIS_TRIGGER_TOKEN}"
+
+# Template for security scan jobs
+.security_scan_template: &security_scan_template
+  artifacts:
+    reports:
+      sast: gl-sast-report.json
+      dast: gl-dast-report.json
+      secrets: gl-secrets-report.json
+      sca: gl-sca-report.json
+      iac: gl-iac-report.json
+    expire_in: 1 week
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+
+# Validate pipeline configuration
+validate:
+  stage: validate
+  image: alpine:latest
+  script:
+    - apk add --no-cache curl
+    - |
+      if ! curl -s --head "${GITLAB_URL:-https://gitlab.com}/api/v4" | head -n 1 | grep -q "200"; then
+        echo "GitLab API is not reachable"
+        exit 1
+      fi
+    - echo "Pipeline configuration validated"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# SAST - Static Application Security Testing
+sast:
+  stage: security-scan
+  image: ghcr.io/gitlab-org/security-products/analyze:2.50.0
+  allow_failure: false
+  variables:
+    SAST_ANALYZER_IMAGE: "ghcr.io/gitlab-org/security-products/analyze:2.50.0"
+    SAST_OPTIONS: "--config /gitlab-sast.toml"
+  script:
+    - echo "Running SAST security scan..."
+    - /analyze --config /gitlab-sast.toml
+  artifacts:
+    reports:
+      sast: gl-sast-report.json
+    expire_in: 1 week
+
+# DAST - Dynamic Application Security Testing
+dast:
+  stage: security-scan
+  image: gitlab/dast:latest
+  allow_failure: false
+  variables:
+    DAST_WEBSITE: "${DAST_WEBSITE:-https://example.com}"
+    DAST.spider_modules: "default"
+    DAST.ajax_spider_modules: "default"
+  script:
+    - echo "Running DAST security scan..."
+    - /usr/bin/dast
+  artifacts:
+    reports:
+      dast: gl-dast-report.json
+    expire_in: 1 week
+
+# SCA - Software Composition Analysis
+sca:
+  stage: security-scan
+  image: gitlab/gitlab-secure-scanners/sca-scanner:latest
+  allow_failure: false
+  script:
+    - echo "Running SCA security scan..."
+    - sca-scanner
+  artifacts:
+    reports:
+      sca: gl-sca-report.json
+    expire_in: 1 week
+
+# Secrets Detection
+secrets:
+  stage: security-scan
+  image: trufflesecurity/trufflehog:latest
+  allow_failure: false
+  script:
+    - echo "Running secrets detection..."
+    - trufflehog filesystem . --json > gl-secrets-report.json
+  artifacts:
+    reports:
+      secrets: gl-secrets-report.json
+    expire_in: 1 week
+
+# IaC - Infrastructure as Code
+iac:
+  stage: security-scan
+  image: gitlab/gitlab-secure-scanners/terraform-validate:latest
+  allow_failure: false
+  script:
+    - echo "Running IaC security scan..."
+    - terraform-validate -p .
+  artifacts:
+    reports:
+      iac: gl-iac-report.json
+    expire_in: 1 week
+
+# Aegis Orchestrator - Triggered after all scans complete
+aegis-orchestrate:
+  stage: aegis-orchestrate
+  image: python:3.12-slim
+  allow_failure: false
+  needs:
+    - validate
+    - sast
+    - dast
+    - sca
+    - secrets
+    - iac
+  variables:
+    AEGIS_GITLAB_URL: "${GITLAB_URL:-https://gitlab.com}"
+    AEGIS_GITLAB_TOKEN: "${GITLAB_TOKEN}"
+    AEGIS_ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+    AEGIS_GCP_PROJECT_ID: "${GCP_PROJECT_ID}"
+    AEGIS_GCP_CREDENTIALS_PATH: "${GCP_CREDENTIALS_PATH}"
+    AEGIS_GCP_ARTIFACTS_BUCKET: "${GCP_ARTIFACTS_BUCKET}"
+    AEGIS_REDIS_HOST: "${REDIS_HOST:-redis}"
+    AEGIS_REDIS_PORT: "${REDIS_PORT:-6379}"
+    AEGIS_POSTGRES_HOST: "${POSTGRES_HOST:-postgres}"
+    AEGIS_POSTGRES_PORT: "${POSTGRES_PORT:-5432}"
+    AEGIS_POSTGRES_DB: "${POSTGRES_DB:-aegis}"
+    AEGIS_POSTGRES_USER: "${POSTGRES_USER:-aegis}"
+    AEGIS_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+  script:
+    - echo "Setting up Aegis environment..."
+    - apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        gcc \
+        && rm -rf /var/lib/apt/lists/*
+    - pip install --no-cache-dir aegis-agent==0.1.0
+    - |
+      echo "Pipeline ID: ${CI_PIPELINE_ID}"
+      echo="Merge Request IID: ${CI_MERGE_REQUEST_IID:-N/A}"
+      echo "Triggering Aegis orchestrator..."
+    - |
+      python -c "
+      import os
+      from aegis.orchestration.main import Orchestrator
+
+      orchestrator = Orchestrator()
+
+      # Build context from pipeline variables
+      context = {
+          'pipeline_id': os.getenv('CI_PIPELINE_ID'),
+          'mr_iid': os.getenv('CI_MERGE_REQUEST_IID'),
+          'project_id': os.getenv('CI_PROJECT_ID'),
+          'project_path': os.getenv('CI_PROJECT_PATH'),
+          'branch': os.getenv('CI_COMMIT_BRANCH'),
+          'commit_sha': os.getenv('CI_COMMIT_SHA'),
+          'pipeline_url': os.getenv('CI_PIPELINE_URL'),
+      }
+
+      # Run orchestration
+      orchestrator.run(context)
+      "
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+      when: always
+  after_script:
+    - echo "Aegis orchestration completed"
+
+# Webhook trigger for real-time pipeline events (optional)
+aegis-webhook:
+  stage: aegis-orchestrate
+  image: python:3.12-slim
+  needs:
+    - aegis-orchestrate
+  variables:
+    AEGIS_WEBHOOK_SECRET: "${AEGIS_WEBHOOK_SECRET}"
+    AEGIS_WEBHOOK_URL: "${AEGIS_WEBHOOK_URL}"
+  script:
+    - echo "Sending webhook notification..."
+    - pip install --no-cache-dir requests python-dotenv
+    - python -c "
+import os
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+payload = {
+    'event_type': 'pipeline_complete',
+    'pipeline_id': os.getenv('CI_PIPELINE_ID'),
+    'project_id': os.getenv('CI_PROJECT_ID'),
+    'status': os.getenv('CI_PIPELINE_STATUS'),
+    'timestamp': '$(date -u +%Y-%m-%dT%H:%M:%SZ)',
+}
+
+response = requests.post(
+    os.getenv('AEGIS_WEBHOOK_URL'),
+    json=payload,
+    headers={'X-GitLab-Event': 'pipeline_complete'},
+    timeout=30
+)
+response.raise_for_status()
+print('Webhook sent successfully')
+"
+  when: always

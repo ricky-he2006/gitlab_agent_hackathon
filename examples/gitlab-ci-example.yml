@@ -1,0 +1,162 @@
+# Example GitLab CI/CD configuration for Aegis integration
+# Add this to your project's .gitlab-ci.yml
+
+variables:
+  AEGIS_URL: "https://aegis-your-project.uc.r.appspot.com"  # Your Cloud Run URL
+  AEGIS_ENABLED: "true"
+
+stages:
+  - build
+  - test
+  - security-scan
+  - aegis-remediate
+  - deploy
+
+# Security scanning jobs (your existing scanners)
+sast:
+  stage: security-scan
+  image: returntocorp/semgrep
+  script:
+    - semgrep --config=auto --json --output=sast-findings.json .
+  artifacts:
+    paths:
+      - sast-findings.json
+    expire_in: 1 week
+  allow_failure: true
+
+dast:
+  stage: security-scan
+  image: owasp/zap2docker-stable
+  script:
+    - zap-baseline.py -t $CI_ENVIRONMENT_URL -J dast-findings.json || true
+  artifacts:
+    paths:
+      - dast-findings.json
+    expire_in: 1 week
+  allow_failure: true
+
+sca:
+  stage: security-scan
+  image: returntocorp/semgrep
+  script:
+    - semgrep --config=auto --json --output=sca-findings.json .
+  artifacts:
+    paths:
+      - sca-findings.json
+    expire_in: 1 week
+  allow_failure: true
+
+secret-detection:
+  stage: security-scan
+  image: trufflesecurity/trufflehog
+  script:
+    - trufflehog filesystem . --json --output=secret-findings.json || true
+  artifacts:
+    paths:
+      - secret-findings.json
+    expire_in: 1 week
+  allow_failure: true
+
+# Aegis Auto-Fix Decision System
+aegis-process:
+  stage: aegis-remediate
+  image: alpine/curl
+  dependencies:
+    - sast
+    - dast
+    - sca
+    - secret-detection
+  script:
+    # Combine findings from all scanners
+    - |
+      cat <<EOF > aegis-payload.json
+      {
+        "gitlab_context": {
+          "project_id": $CI_PROJECT_ID,
+          "project_path": "$CI_PROJECT_PATH",
+          "default_branch": "$CI_DEFAULT_BRANCH",
+          "current_branch": "$CI_COMMIT_REF_NAME",
+          "current_commit": "$CI_COMMIT_SHA",
+          "mr_iid": ${CI_MERGE_REQUEST_IID:-null},
+          "pipeline_id": $CI_PIPELINE_ID
+        },
+        "findings": []
+      }
+      EOF
+
+    # Parse SAST findings and add to payload
+    - |
+      if [ -f sast-findings.json ]; then
+        cat sast-findings.json | jq -r '.results[] | select(.extra.severity != "INFO") | {
+          finding_id: .check_id,
+          domain: "sast",
+          cwe_id: .extra.metadata.cwe[0],
+          severity: .extra.severity | ascii_downcase,
+          risk_score: (if .extra.severity == "ERROR" then 8.0 elif .extra.severity == "WARNING" then 5.0 else 3.0 end),
+          file_path: .path,
+          line_number: .start.line,
+          function_name: .extra.metavars | keys[0] // null,
+          description: .extra.message,
+          snippet: .extra.lines,
+          branch: "$CI_COMMIT_REF_NAME",
+          commit_sha: "$CI_COMMIT_SHA"
+        }' >> sast-parsed.json 2>/dev/null || true
+      fi
+
+    # Send to Aegis API
+    - |
+      echo "Sending findings to Aegis..."
+      curl -s -X POST "$AEGIS_URL/process" \
+        -H "Content-Type: application/json" \
+        -d @aegis-payload.json \
+        -o aegis-response.json \
+        -w "HTTP Status: %{http_code}\n"
+
+    # Display results
+    - cat aegis-response.json | jq .
+
+    # Check if any fixes require human review
+    - |
+      HUMAN_REVIEW_COUNT=$(cat aegis-response.json | jq '.summary.human_review // 0')
+      if [ "$HUMAN_REVIEW_COUNT" -gt 0 ]; then
+        echo "⚠️ $HUMAN_REVIEW_COUNT fix(es) require human review"
+        echo "Check the MR comments for details"
+      fi
+
+    # Check if any fixes failed
+    - |
+      FAILED_COUNT=$(cat aegis-response.json | jq '.summary.failed // 0')
+      if [ "$FAILED_COUNT" -gt 0 ]; then
+        echo "❌ $FAILED_COUNT fix(es) failed to process"
+      fi
+
+    # Summary
+    - |
+      echo ""
+      echo "=== Aegis Auto-Fix Summary ==="
+      cat aegis-response.json | jq '.summary'
+      echo "==============================="
+
+  artifacts:
+    paths:
+      - aegis-response.json
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# Optional: Auto-merge approved fixes
+aegis-auto-merge:
+  stage: aegis-remediate
+  image: alpine/curl
+  needs:
+    - aegis-process
+  script:
+    - echo "Checking for approved auto-fixes..."
+    # This would poll Aegis API for approved fixes and merge them
+    # Implementation depends on your workflow
+  only:
+    - merge_requests
+  when: manual

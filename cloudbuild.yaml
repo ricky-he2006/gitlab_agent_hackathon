@@ -1,0 +1,56 @@
+# Google Cloud Build configuration for Aegis
+# Deploys to Cloud Run
+
+steps:
+  # Build the container image
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/aegis:$SHORT_SHA'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/aegis:latest'
+      - '.'
+
+  # Push the container image to Container Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'gcr.io/$PROJECT_ID/aegis:$SHORT_SHA'
+
+  # Deploy to Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - 'aegis'
+      - '--image'
+      - 'gcr.io/$PROJECT_ID/aegis:$SHORT_SHA'
+      - '--region'
+      - '${_REGION}'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+      - '--set-secrets'
+      - 'GITLAB_TOKEN=aegis-gitlab-token:latest,ANTHROPIC_API_KEY=aegis-anthropic-key:latest'
+      - '--set-env-vars'
+      - 'AEGIS_STRICT_MODE=true,CLAUDE_MODEL=claude-opus-4-6'
+      - '--memory'
+      - '2Gi'
+      - '--cpu'
+      - '2'
+      - '--concurrency'
+      - '100'
+      - '--max-instances'
+      - '10'
+
+images:
+  - 'gcr.io/$PROJECT_ID/aegis:$SHORT_SHA'
+  - 'gcr.io/$PROJECT_ID/aegis:latest'
+
+substitutions:
+  _REGION: us-central1
+
+options:
+  logging: CLOUD_LOGGING_ONLY
